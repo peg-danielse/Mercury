@@ -23,6 +23,15 @@ struct Sample {
   int nvalues = 0;
 };
 
+// One read of a ring. stored is every sample still in memory. stable is how many of those have already
+// been archived (the oldest third, once the ring is full, shrinking until the next third is archived).
+// samples is all of them, or only the stable ones, oldest first.
+struct RingSlice {
+  std::size_t stored = 0;
+  std::size_t stable = 0;
+  std::vector<Sample> samples;
+};
+
 class Ring {
  public:
   Ring(std::size_t capacity, std::vector<std::string> names,
@@ -34,6 +43,8 @@ class Ring {
   void flush();
   // Newest count samples, oldest first. Fewer when the ring is not that full.
   std::vector<Sample> recent(std::size_t count) const;
+  // stable_only keeps the archived samples that are still in the ring. Empty until the first third settles.
+  RingSlice slice(bool stable_only) const;
   std::size_t size() const;
   const std::vector<std::string>& names() const { return names_; }
 

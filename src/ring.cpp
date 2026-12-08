@@ -2,6 +2,7 @@
 
 #include "ring_archive.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -88,6 +89,33 @@ void Ring::flush() {
   std::lock_guard lock(mu_);
   archived_lo_ = oldest;
   archived_hi_ = end;
+}
+
+RingSlice Ring::slice(bool stable_only) const {
+  std::lock_guard lock(mu_);
+  RingSlice out;
+  out.stored = size_;
+  if (size_ == 0 || slots_.empty() || pushed_ < size_) {
+    return out;
+  }
+  const std::size_t oldest = pushed_ - size_;
+  std::size_t stable_from = oldest;
+  std::size_t stable_to = oldest;
+  if (archived_hi_ > archived_lo_) {
+    stable_from = std::max(archived_lo_, oldest);
+    stable_to = std::min(archived_hi_, pushed_);
+    if (stable_to < stable_from) {
+      stable_to = stable_from;
+    }
+  }
+  out.stable = stable_to - stable_from;
+  const std::size_t from = stable_only ? stable_from : oldest;
+  const std::size_t to = stable_only ? stable_to : pushed_;
+  out.samples.reserve(to - from);
+  for (std::size_t index = from; index < to; ++index) {
+    out.samples.push_back(slots_[index % slots_.size()]);
+  }
+  return out;
 }
 
 std::vector<Sample> Ring::recent(std::size_t count) const {

@@ -81,6 +81,10 @@ add_test(NAME cpustat_test COMMAND cpustat_test)
 add_test(NAME replica_integration COMMAND ${CMAKE_SOURCE_DIR}/src/test/replica_it.sh)
 set_tests_properties(replica_integration PROPERTIES
   ENVIRONMENT "MERCURY_BIN=$<TARGET_FILE:mercury>;REUSE_BIN=$<TARGET_FILE:reuse_probe>" TIMEOUT 60)
+add_test(NAME cluster_test COMMAND python3 ${CMAKE_SOURCE_DIR}/src/test/test_cluster.py)
+add_test(NAME cluster_integration COMMAND ${CMAKE_SOURCE_DIR}/src/test/cluster_it.sh)
+set_tests_properties(cluster_integration PROPERTIES
+  ENVIRONMENT "MERCURY_BIN=$<TARGET_FILE:mercury>;PROBE_BIN=$<TARGET_FILE:env_probe>" TIMEOUT 60 SKIP_RETURN_CODE 77)
 add_test(NAME smoke_integration COMMAND ${CMAKE_SOURCE_DIR}/src/test/smoke_it.sh)
 set_tests_properties(smoke_integration PROPERTIES
   ENVIRONMENT "MERCURY_BIN=$<TARGET_FILE:mercury>;PROBE_BIN=$<TARGET_FILE:env_probe>" TIMEOUT 60)

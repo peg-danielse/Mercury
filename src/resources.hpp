@@ -117,3 +117,13 @@ std::optional<double> groups_load(const std::vector<std::string>& names, std::in
 
 // count is how many of the newest samples to copy. Zero copies every sample stored.
 std::vector<ResourceRingView> resource_rings(std::size_t count);
+
+// Every resource-group ring. stable_only copies the archived samples; stored and stable are still counted.
+struct GroupSlice {
+  ResourceLevel level = ResourceLevel::Core;
+  std::string name;
+  std::vector<std::string> counters;
+  RingSlice ring;
+};
+
+std::vector<GroupSlice> group_slices(bool stable_only);

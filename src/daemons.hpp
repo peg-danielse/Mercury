@@ -11,6 +11,8 @@ void raise_nofile();
 std::string ring_archive_dir();
 
 std::optional<std::string> stat_route(const std::string& request);
+// POST /executable {exec_path} -> {ok} when that path is executable on this worker. Does not start it.
+std::optional<std::string> executable_route(const std::string& request);
 std::optional<std::string> start_route(const std::string& request);
 std::optional<std::string> migrate_route(const std::string& request);
 std::optional<std::string> cpus_route(const std::string& request);
@@ -30,6 +32,8 @@ std::optional<std::string> llm_state_route(const std::string& request);
 std::optional<std::string> llm_act_route(const std::string& request);
 std::optional<std::string> map_route(const std::string& request);
 std::optional<std::string> rings_route(const std::string& request);
+// GET /metrics[?part=all|stable]: columnar samples of every ring now in memory.
+std::optional<std::string> metrics_route(const std::string& request);
 std::optional<std::string> kill_route(const std::string& request);
 
 // Async-signal-safe: writes cgroup.kill in every daemon cgroup this mercury created, then removes

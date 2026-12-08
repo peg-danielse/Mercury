@@ -67,11 +67,55 @@ void check(std::size_t capacity, int pushes) {
 
 }  // namespace
 
+void check_slice() {
+  const std::string path = "/tmp/ring_slice_" + std::to_string(::getpid()) + ".mring";
+  ::unlink(path.c_str());
+  Ring ring(6, {"v"}, std::make_shared<RingArchive>(path, std::vector<std::string>{"v"}));
+  auto push = [&](int ts) {
+    Sample sample;
+    sample.timestamp_ns = ts;
+    sample.nvalues = 1;
+    sample.value[0] = static_cast<std::uint64_t>(ts);
+    ring.push(sample);
+  };
+  for (int ts = 1; ts <= 6; ++ts) {
+    push(ts);
+  }
+  const auto full = ring.slice(false);
+  const auto stable = ring.slice(true);
+  bool ok = full.stored == 6 && full.stable == 2 && full.samples.size() == 6 && stable.samples.size() == 2 &&
+            stable.samples[0].timestamp_ns == 1 && stable.samples[1].timestamp_ns == 2;
+  for (int ts = 7; ok && ts <= 8; ++ts) {
+    push(ts);
+  }
+  const auto next = ring.slice(true);
+  ok = ok && next.stored == 6 && next.stable == 2 && next.samples.size() == 2 && next.samples[0].timestamp_ns == 3 &&
+       next.samples[1].timestamp_ns == 4;
+  const auto before = ring.slice(false);
+  Ring fresh(6, {"v"});
+  for (int ts = 1; ts <= 5; ++ts) {
+    Sample sample;
+    sample.timestamp_ns = ts;
+    sample.nvalues = 1;
+    fresh.push(sample);
+  }
+  const auto unsettled = fresh.slice(true);
+  ok = ok && unsettled.stored == 5 && unsettled.stable == 0 && unsettled.samples.empty();
+  ok = ok && before.samples.size() == before.stored;
+  if (!ok) {
+    ++failures;
+    std::cerr << "FAIL slice stored " << full.stored << " stable " << full.stable << " next " << next.stable
+              << std::endl;
+  }
+  ::unlink(path.c_str());
+}
+
 int main() {
   for (const int pushes : {1, 4, 5, 6, 7, 8, 11, 20, 61}) {
     check(6, pushes);
   }
   check(9, 100);
+  check_slice();
   if (failures != 0) {
     std::cerr << "ring_test " << failures << " failure(s)" << std::endl;
     return 1;

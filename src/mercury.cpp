@@ -4,7 +4,9 @@
 #include "gnn.hpp"
 #include "resources.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -14,11 +16,14 @@
 #include <cstring>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -144,6 +149,50 @@ void pin_to(int cpu) {
   }
 }
 
+bool ipv4_address(const std::string& text) {
+  in_addr parsed{};
+  return ::inet_pton(AF_INET, text.c_str(), &parsed) == 1;
+}
+
+// Posts the worker's share to MERCURY_CONTROLLER until the process exits.
+void register_loop(std::string url, std::string body) {
+  while (!url.empty() && url.back() == '/') {
+    url.pop_back();
+  }
+  url += "/register";
+  bool announced = false;
+  bool complained = false;
+  while (true) {
+    if (http_post(url, body)) {
+      if (!announced) {
+        std::cout << "registered with " << url << std::endl;
+        announced = true;
+      }
+      complained = false;
+    } else if (!complained) {
+      std::cerr << "register failed for " << url << std::endl;
+      complained = true;
+      announced = false;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  }
+}
+
+std::string register_body(const std::string& hostname, const std::string& advertise, int port,
+                          const std::vector<int>& share) {
+  std::ostringstream out;
+  out << "{\"hostname\":\"" << json_escape(hostname) << "\",\"address\":\"http://" << advertise << ':' << port
+      << "\",\"cpus\":[";
+  for (std::size_t i = 0; i < share.size(); ++i) {
+    if (i != 0) {
+      out << ',';
+    }
+    out << share[i];
+  }
+  out << "]}";
+  return out.str();
+}
+
 int parse_cpu(const char* text) {
   try {
     std::size_t used = 0;
@@ -230,6 +279,9 @@ std::string route(const std::string& request) {
   if (auto response = ping_route(request)) {
     return *response;
   }
+  if (auto response = executable_route(request)) {
+    return *response;
+  }
   if (auto response = stat_route(request)) {
     return *response;
   }
@@ -269,6 +321,9 @@ std::string route(const std::string& request) {
   if (auto response = rings_route(request)) {
     return *response;
   }
+  if (auto response = metrics_route(request)) {
+    return *response;
+  }
   if (auto response = kill_route(request)) {
     return *response;
   }
@@ -279,15 +334,23 @@ std::string route(const std::string& request) {
 
 int main(int argc, char** argv) {
   // --numa-balancing=keep (or MERCURY_NUMA_BALANCING=keep) leaves the sysctl alone.
+  // --listen=ADDR (or MERCURY_LISTEN) binds that IPv4 address. The default is 127.0.0.1.
   bool keep_numa = false;
+  std::string listen_addr = "127.0.0.1";
   if (const char* env = std::getenv("MERCURY_NUMA_BALANCING"); env != nullptr && std::string(env) == "keep") {
     keep_numa = true;
+  }
+  if (const char* env = std::getenv("MERCURY_LISTEN"); env != nullptr && env[0] != '\0') {
+    listen_addr = env;
   }
   {
     int out = 1;
     for (int i = 1; i < argc; ++i) {
-      if (std::string(argv[i]) == "--numa-balancing=keep") {
+      const std::string arg = argv[i];
+      if (arg == "--numa-balancing=keep") {
         keep_numa = true;
+      } else if (arg.rfind("--listen=", 0) == 0) {
+        listen_addr = arg.substr(std::string("--listen=").size());
       } else {
         argv[out++] = argv[i];
       }
@@ -295,7 +358,7 @@ int main(int argc, char** argv) {
     argc = out;
   }
   if (argc < 2) {
-    std::cerr << "usage: mercury [--numa-balancing=keep] <port> [cpu...]\n";
+    std::cerr << "usage: mercury [--numa-balancing=keep] [--listen=ADDR] <port> [cpu...]\n";
     return 1;
   }
   try {
@@ -313,6 +376,18 @@ int main(int argc, char** argv) {
     const int port_number = std::stoi(argv[1]);
     if (port_number < 1 || port_number > 65535) {
       throw std::runtime_error("invalid port");
+    }
+    if (!ipv4_address(listen_addr)) {
+      throw std::runtime_error("invalid listen address");
+    }
+    std::string advertise = listen_addr;
+    if (const char* env = std::getenv("MERCURY_ADVERTISE"); env != nullptr && env[0] != '\0') {
+      advertise = env;
+    } else if (advertise == "0.0.0.0") {
+      advertise = "127.0.0.1";
+    }
+    if (!ipv4_address(advertise) || advertise == "0.0.0.0") {
+      throw std::runtime_error("invalid advertise address");
     }
     std::vector<int> cpus;
     if (argc == 2) {
@@ -350,7 +425,24 @@ int main(int argc, char** argv) {
       init_cpustat(ring_archive_dir(), period != nullptr ? std::stoi(period) : 50, cpu != nullptr ? std::stoi(cpu) : -1);
     }
     init_pool_from_env();
-    serve(static_cast<std::uint16_t>(port_number), "mercury", route);
+    if (const char* controller = std::getenv("MERCURY_CONTROLLER"); controller != nullptr && controller[0] != '\0') {
+      std::string hostname = "localhost";
+      if (const char* named = std::getenv("MERCURY_HOSTNAME"); named != nullptr && named[0] != '\0') {
+        hostname = named;
+      } else {
+        char buf[256];
+        if (::gethostname(buf, sizeof(buf)) == 0) {
+          buf[sizeof(buf) - 1] = '\0';
+          hostname = buf;
+        }
+      }
+      std::vector<int> share = cpus;
+      std::sort(share.begin(), share.end());
+      std::thread(register_loop, std::string(controller),
+                  register_body(hostname, advertise, port_number, share))
+          .detach();
+    }
+    serve(static_cast<std::uint16_t>(port_number), "mercury", route, listen_addr);
   } catch (const std::exception& error) {
     std::cerr << error.what() << std::endl;
     return 1;  // atexit restores numa_balancing

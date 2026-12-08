@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cctype>
@@ -124,6 +125,123 @@ void send_all(int fd, std::string_view message) {
 
 std::string request_target(const std::string& request) { return http_target(request); }
 
+std::string json_escape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const unsigned char c : text) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          constexpr char hex[] = "0123456789abcdef";
+          out += "\\u00";
+          out += hex[c >> 4];
+          out += hex[c & 0xf];
+        } else {
+          out += static_cast<char>(c);
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+namespace {
+
+bool parse_http_url(std::string_view url, std::string& host, int& port, std::string& path) {
+  constexpr std::string_view prefix = "http://";
+  if (!url.starts_with(prefix)) {
+    return false;
+  }
+  url.remove_prefix(prefix.size());
+  const auto slash = url.find('/');
+  if (slash == std::string_view::npos || slash == 0) {
+    return false;
+  }
+  const auto hostport = url.substr(0, slash);
+  path.assign(url.substr(slash));
+  const auto colon = hostport.rfind(':');
+  if (colon == std::string_view::npos || colon == 0 || colon + 1 >= hostport.size()) {
+    return false;
+  }
+  host.assign(hostport.substr(0, colon));
+  try {
+    std::size_t used = 0;
+    const auto text = std::string(hostport.substr(colon + 1));
+    port = std::stoi(text, &used);
+    if (used != text.size() || port < 1 || port > 65535) {
+      return false;
+    }
+  } catch (const std::exception&) {
+    return false;
+  }
+  in_addr parsed{};
+  return ::inet_pton(AF_INET, host.c_str(), &parsed) == 1;
+}
+
+}  // namespace
+
+bool http_post(std::string_view url, std::string_view body) {
+  std::string host;
+  std::string path;
+  int port = 0;
+  if (!parse_http_url(url, host, port, path)) {
+    return false;
+  }
+  Socket client{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+  if (client.get() < 0) {
+    return false;
+  }
+  timeval timeout{};
+  timeout.tv_sec = 1;
+  ::setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  ::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(static_cast<std::uint16_t>(port));
+  if (::inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+    return false;
+  }
+  if (::connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+    return false;
+  }
+  std::ostringstream request;
+  request << "POST " << path << " HTTP/1.1\r\n"
+          << "Host: " << host << ':' << port << "\r\n"
+          << "Content-Type: application/json\r\n"
+          << "Content-Length: " << body.size() << "\r\n"
+          << "Connection: close\r\n\r\n";
+  const auto header = request.str();
+  try {
+    send_all(client.get(), header);
+    send_all(client.get(), body);
+  } catch (const std::exception&) {
+    return false;
+  }
+  char buffer[128];
+  const auto n = ::recv(client.get(), buffer, sizeof(buffer), 0);
+  if (n < 12) {
+    return false;
+  }
+  const std::string line(buffer, static_cast<std::size_t>(n));
+  return line.starts_with("HTTP/1.1 2");
+}
+
 std::string http_response(int status, std::string_view reason, std::string_view body,
                           std::string_view content_type) {
   std::ostringstream out;
@@ -161,7 +279,8 @@ void handle_client(int fd, std::string (*route)(const std::string& request)) {
 
 }  // namespace
 
-void serve(std::uint16_t port, std::string_view name, std::string (*route)(const std::string& request)) {
+void serve(std::uint16_t port, std::string_view name, std::string (*route)(const std::string& request),
+          std::string_view listen_addr) {
   Socket listener{::socket(AF_INET, SOCK_STREAM, 0)};
   if (listener.get() < 0) {
     throw std::runtime_error("socket failed");
@@ -172,14 +291,16 @@ void serve(std::uint16_t port, std::string_view name, std::string (*route)(const
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_port = htons(port);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::inet_pton(AF_INET, std::string(listen_addr).c_str(), &address.sin_addr) != 1) {
+    throw std::runtime_error("invalid listen address");
+  }
   if (::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
     throw std::runtime_error("bind failed");
   }
   if (::listen(listener.get(), 16) < 0) {
     throw std::runtime_error("listen failed");
   }
-  std::cout << name << " listening on 127.0.0.1:" << port << std::endl;
+  std::cout << name << " listening on " << listen_addr << ':' << port << std::endl;
 
   while (true) {
     const int accepted = ::accept(listener.get(), nullptr, nullptr);

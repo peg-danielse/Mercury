@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull and build the Mercury worker on pd-gpu
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/paul/Mercury/tools/deploy/mercury-wg.sh update

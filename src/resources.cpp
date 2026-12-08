@@ -843,6 +843,25 @@ std::optional<double> groups_load(const std::vector<std::string>& names, std::in
   return static_cast<double>(busy) / static_cast<double>(span);
 }
 
+std::vector<GroupSlice> group_slices(bool stable_only) {
+  std::vector<GroupSlice> out;
+  if (!ready) {
+    return out;
+  }
+  out.reserve(groups.size());
+  for (const auto& group : groups) {
+    GroupSlice slice;
+    slice.level = group.level;
+    slice.name = group.name;
+    if (group.ring) {
+      slice.counters = group.ring->names();
+      slice.ring = group.ring->slice(stable_only);
+    }
+    out.push_back(std::move(slice));
+  }
+  return out;
+}
+
 std::vector<ResourceRingView> resource_rings(std::size_t count) {
   std::vector<ResourceRingView> views;
   if (!ready) {

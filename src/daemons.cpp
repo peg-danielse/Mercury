@@ -67,6 +67,25 @@ void raise_nofile() {
   ::setrlimit(RLIMIT_NOFILE, &limit);
 }
 
+// MERCURY_CONTROLLER is http://IPv4:port with no path. A set value makes this worker register and report exits.
+void report_exit_to_controller(const std::string& daemon_id, int exit_code, const std::string& log) {
+  const char* controller = std::getenv("MERCURY_CONTROLLER");
+  if (controller == nullptr || controller[0] == '\0') {
+    return;
+  }
+  std::string url = controller;
+  while (!url.empty() && url.back() == '/') {
+    url.pop_back();
+  }
+  constexpr std::size_t kMaxLog = 32768;
+  const auto clipped = log.size() > kMaxLog ? log.substr(0, kMaxLog) : log;
+  const std::string body = "{\"daemon_id\":\"" + json_escape(daemon_id) + "\",\"exit_code\":" +
+                           std::to_string(exit_code) + ",\"log\":\"" + json_escape(clipped) + "\"}";
+  if (!http_post(url + "/exited", body)) {
+    std::cerr << "exited daemon_id=" << daemon_id << " controller post failed" << std::endl;
+  }
+}
+
 namespace {
 
 constexpr std::string_view kJson = "application/json";
@@ -879,6 +898,36 @@ void watch_daemon(std::string daemon_id, pid_t pid, int out_fd, int err_fd) {
   note_event(daemon_id, "exit", "exit code " + std::to_string(exit_code));
   std::cout << "exited daemon_id=" << daemon_id << " exit_code=" << exit_code << " finished=" << finished
             << " log=" << log << std::endl;
+  report_exit_to_controller(daemon_id, exit_code, log);
+}
+
+struct DaemonSlice {
+  std::string name;
+  std::vector<std::string> counters;
+  RingSlice ring;
+};
+
+// Copies each running daemon's cgroup ring. The ring lock is taken after daemons_mu is dropped.
+std::vector<DaemonSlice> daemon_slices(bool stable_only) {
+  std::vector<std::pair<std::string, std::shared_ptr<Ring>>> held;
+  {
+    std::lock_guard lock(daemons_mu);
+    for (const auto& daemon : daemons) {
+      if (daemon.running && daemon.ring) {
+        held.emplace_back(daemon.daemon_id, daemon.ring);
+      }
+    }
+  }
+  std::vector<DaemonSlice> out;
+  out.reserve(held.size());
+  for (const auto& [name, ring] : held) {
+    DaemonSlice slice;
+    slice.name = name;
+    slice.counters = ring->names();
+    slice.ring = ring->slice(stable_only);
+    out.push_back(std::move(slice));
+  }
+  return out;
 }
 
 }  // namespace
@@ -889,6 +938,18 @@ void set_daemon_cpus(std::vector<int> cpus) {
 }
 
 void set_mercury_cpu(int cpu) { mercury_linux_cpu = cpu; }
+
+std::optional<std::string> executable_route(const std::string& request) {
+  if (request_target(request) != "/executable") {
+    return std::nullopt;
+  }
+  const auto exec_path = json_value(request_body(request), "exec_path");
+  if (!exec_path || exec_path->empty()) {
+    return http_response(400, "Bad Request", ok_json(false), kJson);
+  }
+  const bool ok = ::access(exec_path->c_str(), X_OK) == 0;
+  return http_response(200, "OK", ok_json(ok), kJson);
+}
 
 std::optional<std::string> stat_route(const std::string& request) {
   if (request_target(request) != "/stat") {
@@ -3317,6 +3378,9 @@ struct DegradeState {
   std::optional<std::pair<std::string, double>> measuring;  // route just disabled, load before
   int calm = 0;
   std::int64_t changed_at_ns = 0;
+  std::string trigger = "load";  // "load": the system's busy share; "errors": the critical routes' error rate
+  double error_above = 0.08;     // errors trigger: shed an optional route while more than this share of critical requests fail
+  std::vector<std::string> critical;  // errors trigger: the routes whose requests count
 };
 std::mutex degrade_mu;
 DegradeState degrade_state;
@@ -3350,6 +3414,96 @@ bool write_policy(const std::string& daemon_id, const std::vector<std::string>& 
   return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+// Writes the disabled set to every daemon of the degrade state and logs the change. measure says what triggered it.
+void publish_degrade(DegradeState& d, const std::string& change, const std::string& measure) {
+  d.changed_at_ns = monotonic_ns();
+  for (const auto& id : d.daemons) {
+    if (!write_policy(id, d.disabled)) {
+      std::cerr << "degrade daemon_id=" << id << " cannot write " << policy_path(id) << std::endl;
+    }
+  }
+  std::ostringstream disabled;
+  for (std::size_t i = 0; i < d.disabled.size(); ++i) {
+    disabled << (i ? "," : "") << d.disabled[i];
+  }
+  std::cout << "degrade daemon_id=" << d.daemon_id << " " << change << " " << measure << " disabled=[" << disabled.str()
+            << "] t_ns=" << monotonic_ns() << std::endl;
+  note_event(d.daemon_id, "degrade", change + " at " + measure + ", disabled [" + disabled.str() + "]");
+}
+
+// The frontend's per-route totals (requests, errors) written beside its policy file. Empty when there is no file yet.
+std::optional<std::map<std::string, std::pair<long long, long long>>> read_error_counts(const std::string& daemon_id) {
+  const auto policy = policy_path(daemon_id);
+  std::ifstream in(policy.substr(0, policy.size() - std::string(".policy").size()) + ".errors");
+  if (!in) {
+    return std::nullopt;
+  }
+  std::map<std::string, std::pair<long long, long long>> counts;
+  std::string route;
+  long long total = 0;
+  long long errors = 0;
+  while (in >> route >> total >> errors) {
+    counts[route] = {total, errors};
+  }
+  return counts;
+}
+
+// Errors trigger, once per window: the share of critical-route requests that failed since the last window. Shedding
+// follows the same order as the load trigger, and a route comes back after `hold` windows at or under half the line.
+// Windows with fewer than kDegradeMinRequests critical requests change nothing.
+constexpr long long kDegradeMinRequests = 20;
+void degrade_errors_step(const DegradeState& st, std::int64_t now, std::int64_t window_ns) {
+  static std::map<std::string, std::pair<long long, long long>> last;
+  static std::int64_t last_ns = 0;
+  if (now - last_ns < window_ns || st.daemons.empty()) {
+    return;
+  }
+  last_ns = now;
+  const auto counts = read_error_counts(st.daemons.front());
+  if (!counts) {
+    return;
+  }
+  long long requests = 0;
+  long long failed = 0;
+  bool reset = false;
+  for (const auto& route : st.critical) {
+    const auto cur = counts->count(route) ? counts->at(route) : std::pair<long long, long long>{0, 0};
+    const auto prev = last.count(route) ? last.at(route) : std::pair<long long, long long>{0, 0};
+    reset = reset || cur.first < prev.first;
+    requests += cur.first - prev.first;
+    failed += cur.second - prev.second;
+  }
+  last = *counts;
+  if (reset || requests < kDegradeMinRequests) {
+    return;
+  }
+  const double rate = static_cast<double>(failed) / static_cast<double>(requests);
+  std::lock_guard lock(degrade_mu);
+  auto& d = degrade_state;
+  if (!d.enabled || d.daemon_id != st.daemon_id) {
+    return;
+  }
+  std::string change;
+  if (rate > d.error_above && d.disabled.size() < d.routes.size()) {
+    d.disabled.push_back(d.routes[d.disabled.size()]);
+    d.calm = 0;
+    change = "disabled " + d.disabled.back();
+  } else if (!d.disabled.empty()) {
+    d.calm = rate <= d.error_above / 2 ? d.calm + 1 : 0;
+    if (d.calm >= d.hold) {
+      change = "enabled " + d.disabled.back();
+      d.disabled.pop_back();
+      d.calm = 0;
+    }
+  }
+  if (change.empty()) {
+    return;
+  }
+  std::ostringstream measure;
+  measure << "errors=" << rate;
+  publish_degrade(d, change, measure.str());
+}
+
 void degrade_loop() {
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -3361,6 +3515,10 @@ void degrade_loop() {
     const auto now = monotonic_ns();
     const auto window_ns = static_cast<std::int64_t>(st.window_ms) * 1000000LL;
     if (!st.enabled || now - st.changed_at_ns < window_ns) {
+      continue;
+    }
+    if (st.trigger == "errors") {
+      degrade_errors_step(st, now, window_ns);
       continue;
     }
     const auto load = system_load(now - window_ns);
@@ -3396,19 +3554,9 @@ void degrade_loop() {
     if (change.empty()) {
       continue;
     }
-    d.changed_at_ns = monotonic_ns();
-    for (const auto& id : d.daemons) {
-      if (!write_policy(id, d.disabled)) {
-        std::cerr << "degrade daemon_id=" << id << " cannot write " << policy_path(id) << std::endl;
-      }
-    }
-    std::ostringstream disabled;
-    for (std::size_t i = 0; i < d.disabled.size(); ++i) {
-      disabled << (i ? "," : "") << d.disabled[i];
-    }
-    std::cout << "degrade daemon_id=" << d.daemon_id << " " << change << " load=" << *load << " disabled=[" << disabled.str()
-              << "] t_ns=" << monotonic_ns() << std::endl;
-    note_event(d.daemon_id, "degrade", change + " at load " + pct(*load) + ", disabled [" + disabled.str() + "]");
+    std::ostringstream measure;
+    measure << "load=" << *load;
+    publish_degrade(d, change, measure.str());
   }
 }
 
@@ -3436,9 +3584,14 @@ std::optional<std::string> degrade_route(const std::string& request) {
     next.above = scale_double(body, "above", 0.8, bad);
     next.window_ms = scale_int(body, "window_ms", 1000, bad);
     next.hold = scale_int(body, "hold", 5, bad);
+    next.trigger = json_value(body, "trigger").value_or("load");
+    next.error_above = scale_double(body, "error_above", 0.08, bad);
+    next.critical = split_list(json_value(body, "critical").value_or(""), ',');
     const auto enabled = json_value(body, "enabled");
     next.enabled = !enabled || *enabled == "true";
     if (bad || (next.enabled && next.routes.empty()) || !(next.above > 0 && next.above < 1) || next.hold < 1 ||
+        (next.trigger != "load" && next.trigger != "errors") || !(next.error_above > 0 && next.error_above < 1) ||
+        (next.trigger == "errors" && next.critical.empty()) ||
         next.window_ms < kSampleMs || next.window_ms > kHistorySeconds * 1000) {
       return http_response(400, "Bad Request", ok_json(false), kJson);
     }
@@ -3731,6 +3884,127 @@ std::optional<std::string> rings_route(const std::string& request) {
   constexpr std::size_t kDefaultRingSamples = 100;
   const auto count = asked ? *asked : kDefaultRingSamples;
   return http_response(200, "OK", rings_json(resource_rings(count)), kJson);
+}
+
+static void append_i64(std::ostringstream& out, const std::vector<Sample>& samples) {
+  out << '[';
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    if (i != 0) {
+      out << ',';
+    }
+    out << samples[i].timestamp_ns;
+  }
+  out << ']';
+}
+
+static void append_column(std::ostringstream& out, const std::vector<Sample>& samples, int column) {
+  out << '[';
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    if (i != 0) {
+      out << ',';
+    }
+    const auto& sample = samples[i];
+    out << (column < sample.nvalues ? sample.value[column] : 0);
+  }
+  out << ']';
+}
+
+static void append_counters(std::ostringstream& out, const std::vector<std::string>& counters,
+                            const std::vector<Sample>& samples) {
+  out << ",\"counters\":[";
+  for (std::size_t i = 0; i < counters.size(); ++i) {
+    if (i != 0) {
+      out << ',';
+    }
+    out << '"' << json_escape(counters[i]) << '"';
+  }
+  out << "],\"t\":";
+  append_i64(out, samples);
+  for (std::size_t c = 0; c < counters.size() && c < static_cast<std::size_t>(kMaxCounters); ++c) {
+    out << ",\"" << json_escape(counters[c]) << "\":";
+    append_column(out, samples, static_cast<int>(c));
+  }
+}
+
+static std::string metrics_json(bool stable_only) {
+  const auto groups = group_slices(stable_only);
+  const auto daemons = daemon_slices(stable_only);
+  const auto cpus = cpustat_slices(stable_only);
+  std::size_t sent = 0;
+  std::size_t stored = 0;
+  std::size_t stable = 0;
+  auto tally = [&](const RingSlice& ring) {
+    stored += ring.stored;
+    stable += ring.stable;
+    sent += ring.samples.size();
+  };
+  for (const auto& group : groups) {
+    tally(group.ring);
+  }
+  for (const auto& daemon : daemons) {
+    tally(daemon.ring);
+  }
+  for (const auto& cpu : cpus) {
+    tally(cpu.ring);
+  }
+  std::ostringstream out;
+  out << "{\"sample_ms\":" << kSampleMs << ",\"capacity\":" << kRingSlots << ",\"part\":\""
+      << (stable_only ? "stable" : "all") << "\",\"rings\":" << (groups.size() + daemons.size() + cpus.size())
+      << ",\"stored\":" << stored << ",\"stable\":" << stable << ",\"sent\":" << sent << ",\"series\":[";
+  bool first = true;
+  auto begin = [&] {
+    if (!first) {
+      out << ',';
+    }
+    first = false;
+  };
+  for (const auto& group : groups) {
+    begin();
+    out << "{\"kind\":\"group\",\"level\":\"" << resource_level_name(group.level) << "\",\"name\":\""
+        << json_escape(group.name) << "\",\"stored\":" << group.ring.stored << ",\"stable\":" << group.ring.stable
+        << ",\"sent\":" << group.ring.samples.size();
+    append_counters(out, group.counters, group.ring.samples);
+    out << '}';
+  }
+  for (const auto& daemon : daemons) {
+    begin();
+    out << "{\"kind\":\"daemon\",\"name\":\"" << json_escape(daemon.name) << "\",\"stored\":" << daemon.ring.stored
+        << ",\"stable\":" << daemon.ring.stable << ",\"sent\":" << daemon.ring.samples.size();
+    append_counters(out, daemon.counters, daemon.ring.samples);
+    out << '}';
+  }
+  for (const auto& cpu : cpus) {
+    begin();
+    out << "{\"kind\":\"cpu\",\"name\":\"cpu" << cpu.cpu << "\",\"stored\":" << cpu.ring.stored
+        << ",\"stable\":" << cpu.ring.stable << ",\"sent\":" << cpu.ring.samples.size();
+    append_counters(out, kCpustatNames, cpu.ring.samples);
+    out << '}';
+  }
+  out << "]}";
+  return out.str();
+}
+
+std::optional<std::string> metrics_route(const std::string& request) {
+  const auto target = request_target(request);
+  if (target != "/metrics" && target.rfind("/metrics?", 0) != 0) {
+    return std::nullopt;
+  }
+  bool stable_only = false;
+  if (target != "/metrics") {
+    constexpr std::string_view prefix = "/metrics?part=";
+    const auto part = target.rfind(prefix, 0) == 0 ? target.substr(prefix.size()) : std::string_view{};
+    if (part == "all") {
+      stable_only = false;
+    } else if (part == "stable") {
+      stable_only = true;
+    } else {
+      return http_response(400, "Bad Request", ok_json(false), kJson);
+    }
+  }
+  if (!resources_ready()) {
+    return http_response(500, "Internal Server Error", ok_json(false), kJson);
+  }
+  return http_response(200, "OK", metrics_json(stable_only), kJson);
 }
 
 // Stops one daemon the way /kill does. Empty when it was not running.

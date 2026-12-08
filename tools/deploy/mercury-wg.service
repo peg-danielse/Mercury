@@ -1,0 +1,16 @@
+[Unit]
+Description=Mercury worker on pd-gpu wg0 (10.30.0.1:18080)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/home/paul/Mercury
+ExecStart=/home/paul/Mercury/tools/deploy/mercury-wg.sh run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

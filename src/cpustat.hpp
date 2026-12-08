@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ring.hpp"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -36,6 +38,14 @@ struct CpuWindow {
   double llc_per_ms = 0;
   bool perf = false;
 };
+
+// One CPU's ring. Empty when cpustat is off.
+struct CpuSlice {
+  int cpu = 0;
+  RingSlice ring;
+};
+
+std::vector<CpuSlice> cpustat_slices(bool stable_only);
 
 // Every online CPU's window; empty when cpustat is off or no sample is new enough.
 std::vector<CpuWindow> cpustat_window(std::int64_t from_ns);

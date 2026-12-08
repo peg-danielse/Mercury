@@ -375,3 +375,20 @@ void note_cpuset(const std::string& daemon_id, const std::vector<int>& cpus) {
     placement_log << "]}\n" << std::flush;
   }
 }
+
+std::vector<CpuSlice> cpustat_slices(bool stable_only) {
+  std::vector<CpuSlice> out;
+  if (!enabled) {
+    return out;
+  }
+  out.reserve(cpu_rings.size());
+  for (const auto& [cpu, ring] : cpu_rings) {
+    CpuSlice slice;
+    slice.cpu = cpu;
+    if (ring) {
+      slice.ring = ring->slice(stable_only);
+    }
+    out.push_back(std::move(slice));
+  }
+  return out;
+}
